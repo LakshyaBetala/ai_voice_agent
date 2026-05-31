@@ -431,6 +431,18 @@ returns numeric language sql stable as $$
 $$;
 
 
+-- ── Lead-source configuration (migration 0014) ─────────────────────────────
+alter table public.tenants
+  add column lead_industries     text[] not null default '{}',
+  add column lead_locations      text[] not null default '{}',
+  add column ingest_api_key      text,
+  add column places_sync_enabled bool   not null default false;
+
+create unique index tenants_ingest_api_key_uidx
+  on public.tenants (ingest_api_key)
+  where ingest_api_key is not null;
+
+
 -- =============================================================================
 -- BLOCK 2 — SEED: create your tenant
 -- Run AFTER block 1 succeeds. Copy the returned UUID — you'll need it.

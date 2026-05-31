@@ -1,9 +1,11 @@
 import { requireTenant } from "@/lib/auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { fetchBillingSummary } from "@/lib/billing";
-import { LeadsTable } from "@/components/LeadsTable";
+import { LeadsExplorer } from "@/components/LeadsExplorer";
+import { LeadStatsStrip } from "@/components/LeadStatsStrip";
 import { CsvUploadDialog } from "@/components/CsvUpload";
 import { ManualLeadDialog } from "@/components/ManualLeadDialog";
+import { SyncFromGoogleButton } from "@/components/SyncFromGoogleButton";
 import { LeadsRealtimeRefresher } from "@/components/LeadsRealtimeRefresher";
 import { NavBar } from "@/components/NavBar";
 
@@ -32,17 +34,27 @@ export default async function LeadsPage() {
       />
       <main className="mx-auto max-w-6xl space-y-6 p-6">
         <LeadsRealtimeRefresher />
-        <header className="flex items-center justify-between">
-          <h1 className="text-2xl font-semibold">Leads</h1>
-          <div className="flex gap-2">
+
+        <header className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Leads</h1>
+            <p className="text-sm text-muted-foreground">
+              Pipeline view — filter by score, search across fields, call from any row.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <SyncFromGoogleButton />
             <ManualLeadDialog />
             <CsvUploadDialog />
           </div>
         </header>
+
+        <LeadStatsStrip tenantId={tenantId} />
+
         {error ? (
           <p className="text-sm text-destructive">Error: {error.message}</p>
         ) : (
-          <LeadsTable leads={(leads ?? []) as any} />
+          <LeadsExplorer leads={(leads ?? []) as any} />
         )}
       </main>
     </>
