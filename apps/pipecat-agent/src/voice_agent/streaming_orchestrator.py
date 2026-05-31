@@ -232,6 +232,13 @@ async def run_turn_streaming(
         ctx.conversation_state.backchannel_count = 0
     end_call = should_end_call(intent, ctx.conversation_state)
 
+    # Record what the lead actually said BEFORE formatting the user message —
+    # the formatter uses recent_lead_turns to remind the LLM of past answers
+    # so it stops re-asking already-answered questions. Skip pure silence /
+    # backchannels which add nothing and crowd the window.
+    if intent not in ("silence", "backchannel") and stt_result.transcript != "(silence)":
+        ctx.conversation_state.record_lead_turn(stt_result.transcript)
+
     user_msg = _format_user_message(
         stt_result.transcript, prior_slots, ctx.conversation_state,
         lang=transition.current_language.value, intent=intent,
@@ -682,8 +689,42 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         else:
             parts.append('Lead off-topic. Probe ONCE: "Sir, koi chemicals ya industrial supply ki requirement hai aapke business mein?"')
     else:
+        # Surface EVERY known slot — without this the LLM has no memory of
+        # earlier answers and re-asks "what's your delivery timeline?" right
+        # after the lead said "deliver in a week". Each non-empty slot becomes
+        # a "do not re-ask" reminder.
+        known: list[str] = []
         if slots.product_interest:
-            parts.append(f"Known: {slots.product_interest}")
+            known.append(f"product/chemicals: {slots.product_interest}")
+        if slots.volume_monthly_kg:
+            known.append(f"monthly volume: ~{slots.volume_monthly_kg}kg")
+        if getattr(slots.buying_frequency, "value", "unknown") not in ("unknown", None):
+            known.append(f"buying frequency: {slots.buying_frequency.value}")
+        if slots.current_supplier:
+            known.append(f"current supplier: {slots.current_supplier}")
+        if slots.pain_point:
+            known.append(f"pain point: {slots.pain_point}")
+        if getattr(slots.decision_role, "value", "unknown") not in ("unknown", None):
+            known.append(f"role: {slots.decision_role.value}")
+        if slots.timeline_days is not None:
+            known.append(f"timeline: {slots.timeline_days} days")
+
+        if known:
+            parts.append(
+                "[ALREADY ANSWERED — do NOT ask about these again: "
+                + "; ".join(known)
+                + ". Acknowledge what's known, then move to the NEXT unknown.]"
+            )
+
+        # Show the lead's last few lines verbatim so the LLM can ground its
+        # acknowledgement in actual words instead of inventing a paraphrase
+        # that drifts from what was said.
+        prior_lead = conv.recent_lead_turns[:-1] if conv.recent_lead_turns else []
+        if prior_lead:
+            tail = prior_lead[-3:]
+            quoted = " | ".join(f'"{t}"' for t in tail)
+            parts.append(f"[Lead said earlier: {quoted}]")
+
         if slots.buying_confidence >= 0.7:
             parts.append("High interest → push for close.")
         elif conv.consecutive_close_attempts >= 2:

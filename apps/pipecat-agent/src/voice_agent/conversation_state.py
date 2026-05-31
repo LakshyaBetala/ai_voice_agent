@@ -80,6 +80,11 @@ class ConversationState:
     # Recent Priya turns (verbatim) for self-repetition prevention.
     recent_priya_turns: list[str] = field(default_factory=list)
 
+    # Recent lead turns (verbatim, trimmed). Without this the LLM has zero
+    # memory of what the lead said across turns and keeps re-asking the same
+    # questions even after the lead just answered them.
+    recent_lead_turns: list[str] = field(default_factory=list)
+
     # Rolling window of "did the last K turns contain at least one filler?"
     # Used to nudge the LLM if Priya is sounding too formal.
     filler_window: list[bool] = field(default_factory=list)
@@ -160,6 +165,15 @@ class ConversationState:
         self.recent_priya_turns.append(text)
         if len(self.recent_priya_turns) > RECENT_TURNS_WINDOW:
             self.recent_priya_turns = self.recent_priya_turns[-RECENT_TURNS_WINDOW:]
+
+    def record_lead_turn(self, text: str) -> None:
+        """Append a lead utterance to the rolling window. Empty/whitespace skipped."""
+        t = (text or "").strip()
+        if not t:
+            return
+        self.recent_lead_turns.append(t)
+        if len(self.recent_lead_turns) > RECENT_TURNS_WINDOW:
+            self.recent_lead_turns = self.recent_lead_turns[-RECENT_TURNS_WINDOW:]
 
         self.filler_window.append(_contains_filler(text))
         if len(self.filler_window) > FILLER_AUDIT_WINDOW:
