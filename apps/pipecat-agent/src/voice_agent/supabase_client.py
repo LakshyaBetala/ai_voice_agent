@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -24,6 +25,19 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _is_uuid(s: str | None) -> bool:
+    """Gate every persist call — calls.id is a uuid column, so passing the
+    agent's internal log handle ('call-1e4b...') triggers 22P02 on every
+    POST. Better to silently no-op than to spam errors."""
+    return bool(s) and bool(_UUID_RE.match(s))
 
 
 @dataclass
@@ -151,6 +165,8 @@ class AgentSupabaseClient:
         turns: int | None = None,
         tenant_id: str | None = None,
     ) -> None:
+        if not _is_uuid(call_id):
+            return
         payload: dict[str, Any] = {"status": status}
         if duration_sec is not None:
             payload["duration_sec"] = int(duration_sec)
@@ -164,6 +180,8 @@ class AgentSupabaseClient:
         self, *, call_id: str, tenant_id: str, lead_id: str,
         lang: str = "hi-IN",
     ) -> None:
+        if not (_is_uuid(call_id) and _is_uuid(lead_id) and _is_uuid(tenant_id)):
+            return
         await self._post("calls", {
             "id": call_id,
             "tenant_id": tenant_id,
@@ -182,6 +200,8 @@ class AgentSupabaseClient:
         next_action: str | None = None,
         extracted: dict | None = None,
     ) -> None:
+        if not (_is_uuid(call_id) and _is_uuid(lead_id)):
+            return
         import json as _json
         await self._post("lead_scores", {
             "lead_id": lead_id,
@@ -214,8 +234,13 @@ def persist_turn_async(
     latency: dict[str, int],
     used_intro_cache: bool = False,
 ) -> None:
-    """Schedule all per-turn DB writes. Safe to call with db=None (no-op)."""
+    """Schedule all per-turn DB writes. Safe to call with db=None (no-op).
+    Also no-ops if call_id is not a real UUID — the agent supports trial
+    calls without a backing leads row, and those would otherwise spam 22P02
+    errors on every turn."""
     if db is None:
+        return
+    if not _is_uuid(call_id):
         return
 
     async def _run() -> None:

@@ -23,7 +23,9 @@ import asyncio
 import datetime
 import logging
 import os
+import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -120,6 +122,18 @@ _active_calls: dict[str, _ActiveCall] = {}
 # Strong refs to fire-and-forget background tasks (intro pre-synth) so the
 # event loop doesn't garbage-collect them before they finish.
 _bg_tasks: set = set()
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _is_uuid(s: str | None) -> bool:
+    """True iff s looks like a real UUID — used to gate DB writes so we never
+    POST a placeholder like 'call-1e4b...' to a uuid column."""
+    return bool(s) and bool(_UUID_RE.match(s))
+
 
 # call_id of the most recently triggered outbound call. Exotel's static
 # Voicebot applet URL means the WS arrives with no CustomField to match on,
@@ -302,7 +316,10 @@ async def trigger_outbound_call(req: PlaceCallRequest) -> PlaceCallResponse:
             "EXOTEL_FLOW_URL must be set",
         )
 
-    call_id = req.lead_id or f"call-{os.urandom(6).hex()}"
+    # call_id MUST be a real uuid4 — calls.id is a uuid column and downstream
+    # writes (transcripts, turn_latencies, lead_scores) FK to it. The earlier
+    # "call-{hex}" scheme caused every persist to 400 with 22P02.
+    call_id = str(uuid.uuid4())
 
     # Pre-build the CallContext + dependencies. Keyed by call_id; picked up
     # when Exotel's WS connects and reports CustomField=call_id.
@@ -310,6 +327,9 @@ async def trigger_outbound_call(req: PlaceCallRequest) -> PlaceCallResponse:
     ctx = make_initial_context(
         call_id=call_id,
         tenant_id=req.tenant_id,
+        # lead_id falls back to call_id only for ad-hoc trial calls without a
+        # real lead row; DB persistence is gated on _is_uuid(lead_id) so a
+        # made-up lead_id won't trigger a FK violation.
         lead_id=req.lead_id or call_id,
         lead_first_name=req.lead_first_name,
         lead_company=req.lead_company,
@@ -378,8 +398,15 @@ def _resolve_active_call(path_call_id: str, custom_field: str | None) -> tuple[s
                 logger.info("WS matched last-pending call_id=%s (name carried)", key)
             return key, _active_calls[key]
 
-    call_id = custom_field or path_call_id
-    logger.warning("WS start for unknown call_id=%s; bootstrapping default ctx", call_id)
+    incoming = custom_field or path_call_id
+    # Always upgrade the key to a real UUID — DB writes are no-ops on
+    # non-UUID call_ids (see persist_turn_async guard), but at least the
+    # in-memory ctx is consistent and ready if persistence gets enabled.
+    call_id = incoming if _is_uuid(incoming) else str(uuid.uuid4())
+    logger.warning(
+        "WS start for unknown call_id=%s (incoming=%s); bootstrapping default ctx",
+        call_id, incoming,
+    )
     active = _ActiveCall(
         ctx=make_initial_context(
             call_id=call_id, tenant_id="unknown", lead_id=call_id,
@@ -416,6 +443,24 @@ async def exotel_stream(ws: WebSocket, call_id: str) -> None:
                     "call_id=%s stream_sid=%s started (custom_field=%s)",
                     call_id, frame.stream_sid, frame.custom_field,
                 )
+                # Create the parent calls row up front so transcripts /
+                # turn_latencies / qualification_slots can FK to it. Skip when
+                # lead_id is not a real UUID (ad-hoc test calls) — the
+                # persist_turn_async guard then no-ops every per-turn write.
+                if (
+                    active.db is not None
+                    and _is_uuid(active.ctx.call_id)
+                    and _is_uuid(active.ctx.lead_id)
+                ):
+                    try:
+                        await active.db.insert_call(
+                            call_id=active.ctx.call_id,
+                            tenant_id=active.ctx.tenant_id,
+                            lead_id=active.ctx.lead_id,
+                            lang=active.ctx.language_state.current.value,
+                        )
+                    except Exception:
+                        logger.exception("call_id=%s insert_call failed", call_id)
                 # Priya opens the call — greet first, then wait for the lead.
                 # Use the intro pre-synthesized at dial time (instant, no dead
                 # air); fall back to live synth only if it isn't ready yet.

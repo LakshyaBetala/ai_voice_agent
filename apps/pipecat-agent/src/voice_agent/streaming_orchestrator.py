@@ -115,6 +115,38 @@ def split_sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+# -- TTS text sanitiser ----------------------------------------------------
+#
+# The LLM occasionally emits stage directions, parenthetical translations,
+# square-bracket markers, or wraps responses in quotes — all of which the
+# TTS engine reads aloud verbatim. Observed in production:
+#
+#   '"Alright sir, so I\'ll get the team to..."'  → speaks the quote marks
+#   "Vanakkam sarr (Translation: Hello sir...)"   → speaks "(Translation: ...)"
+#   "[switches to Tamil] Vanakkam sarr"           → speaks the bracket bit
+#
+# Strip these before TTS. Keep the substantive reply.
+
+_PARENS_RE = re.compile(r"\s*[\(\[][^)\]]{0,200}[\)\]]")
+_TRANSLATION_PREFIX = re.compile(r"^\s*(translation|note|aside|stage)\s*:\s*", re.I)
+_WRAPPING_QUOTES = re.compile(r'^[\'"“”‘’]+|[\'"“”‘’]+$')
+
+
+def sanitize_for_tts(text: str) -> str:
+    """Strip output artifacts the TTS would otherwise speak aloud.
+
+    Removes parenthetical asides (often the LLM glossing its own Tamil into
+    English), 'Translation:' / 'Note:' prefixes, and leading/trailing
+    quotation marks added by the LLM dressing up its reply.
+    """
+    if not text:
+        return text
+    cleaned = _PARENS_RE.sub("", text)
+    cleaned = _TRANSLATION_PREFIX.sub("", cleaned)
+    cleaned = _WRAPPING_QUOTES.sub("", cleaned).strip()
+    return cleaned
+
+
 # -- Main streaming entry point ---------------------------------------------
 
 async def run_turn_streaming(
@@ -233,6 +265,9 @@ async def run_turn_streaming(
         if len(sentences) > 1:
             # All but last are complete sentences → TTS + yield
             for complete_sentence in sentences[:-1]:
+                spoken = sanitize_for_tts(complete_sentence)
+                if not spoken:
+                    continue  # whole sentence was an aside / stage marker
                 if not first_sentence_done:
                     timings["llm_first_sentence_ms"] = int(
                         (time.monotonic() - llm_t0) * 1000
@@ -241,7 +276,7 @@ async def run_turn_streaming(
 
                 tts_t0 = time.monotonic()
                 phrase_result = await load_or_synthesize_phrase(
-                    text=complete_sentence,
+                    text=spoken,
                     lang=transition.current_language.value,
                     r2_reader=deps.r2_reader,
                     r2_writer=deps.r2_writer,
@@ -255,10 +290,10 @@ async def run_turn_streaming(
                 if phrase_result.used_cache:
                     cache_hits += 1
 
-                full_text_parts.append(complete_sentence)
+                full_text_parts.append(spoken)
                 yield AudioChunkEvent(
                     audio=phrase_result.audio,
-                    text=complete_sentence,
+                    text=spoken,
                     sentence_idx=sentence_idx,
                     used_cache=phrase_result.used_cache,
                 )
@@ -267,14 +302,15 @@ async def run_turn_streaming(
             sentence_buffer = sentences[-1]  # keep incomplete tail
 
     # Flush remaining buffer
-    if sentence_buffer.strip():
+    tail = sanitize_for_tts(sentence_buffer.strip())
+    if tail:
         if not first_sentence_done:
             timings["llm_first_sentence_ms"] = int(
                 (time.monotonic() - llm_t0) * 1000
             )
         tts_t0 = time.monotonic()
         phrase_result = await load_or_synthesize_phrase(
-            text=sentence_buffer.strip(),
+            text=tail,
             lang=transition.current_language.value,
             r2_reader=deps.r2_reader,
             r2_writer=deps.r2_writer,
@@ -288,10 +324,10 @@ async def run_turn_streaming(
         if phrase_result.used_cache:
             cache_hits += 1
 
-        full_text_parts.append(sentence_buffer.strip())
+        full_text_parts.append(tail)
         yield AudioChunkEvent(
             audio=phrase_result.audio,
-            text=sentence_buffer.strip(),
+            text=tail,
             sentence_idx=sentence_idx,
             used_cache=phrase_result.used_cache,
         )
