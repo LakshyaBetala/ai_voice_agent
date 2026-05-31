@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -36,6 +37,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from .pipeline import HARD_CAP_SECONDS, make_initial_context
 from .qualification import QualificationSlots
@@ -51,7 +54,7 @@ from .smallest_tts import (
     synthesize as smallest_synthesize,
 )
 from .gemini_llm import generate as gemini_generate, stream_generate as gemini_stream
-from .groq_llm import generate as groq_generate, stream_generate as groq_stream
+from .groq_llm import GroqError, generate as groq_generate, stream_generate as groq_stream
 from .streaming_orchestrator import (
     AudioChunkEvent,
     StreamingDependencies,
@@ -209,8 +212,15 @@ class _GroqAdapter:
     api_key: str
     model: str
     client: httpx.AsyncClient
+    # When set, slot extraction uses Gemini (off by default so we don't burn
+    # Gemini's free-tier rate budget on every turn).
     gemini_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
+    # Fallback key used ONLY when Groq's streaming respond fails with a 429
+    # / 5xx. Independent of `gemini_key` so we can keep extraction on Groq
+    # but still survive a Groq daily-cap hit on the response path.
+    fallback_gemini_key: str = ""
+    fallback_gemini_model: str = "gemini-2.0-flash"
 
     async def respond(self, system_message: str, user_message: str) -> str:
         resp = await groq_generate(
@@ -223,11 +233,44 @@ class _GroqAdapter:
         return resp.text
 
     async def stream_respond(self, system_message: str, user_message: str):
-        async for chunk in groq_stream(
+        """Stream from Groq, fall back to Gemini on 429 / 5xx so a daily-cap
+        hit on Groq doesn't kill the live call. Production logs caught this
+        the hard way: Groq raised 'Rate limit reached on tokens per day' mid-
+        stream and the orchestrator just crashed; the lead got silence."""
+        first_chunk = True
+        try:
+            async for chunk in groq_stream(
+                system_message=system_message,
+                user_message=user_message,
+                api_key=self.api_key,
+                model=self.model,
+                client=self.client,
+            ):
+                first_chunk = False
+                yield chunk
+            return
+        except GroqError as exc:
+            msg = str(exc).lower()
+            transient = (
+                "429" in msg or "rate limit" in msg or "tokens per day" in msg
+                or "500" in msg or "502" in msg or "503" in msg or "504" in msg
+            )
+            # Only fall back if we haven't already started speaking — once
+            # Priya has emitted text, switching providers mid-sentence would
+            # produce gibberish. If we crashed mid-stream, propagate.
+            fb_key = self.fallback_gemini_key or self.gemini_key
+            if not (transient and first_chunk and fb_key):
+                raise
+            logger.warning(
+                "groq stream failed (%s) before first chunk; falling back to gemini",
+                exc,
+            )
+        # Reached only on transient failure before any chunk yielded.
+        async for chunk in gemini_stream(
             system_message=system_message,
             user_message=user_message,
-            api_key=self.api_key,
-            model=self.model,
+            api_key=self.fallback_gemini_key or self.gemini_key,
+            model=self.fallback_gemini_model or self.gemini_model,
             client=self.client,
         ):
             yield chunk

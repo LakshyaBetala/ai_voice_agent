@@ -108,6 +108,16 @@ class ConversationState:
     # explaining and asks a short, direct question to pull them in.
     backchannel_count: int = 0
 
+    # Consecutive "normal" turns that produced no new qualifying info AND
+    # were short / non-committal. Three of these in a row = not a buyer,
+    # exit warmly. Call 1 went 371s because we had no such counter — lead
+    # kept asking general chemistry questions and Priya kept selling.
+    unproductive_turn_count: int = 0
+
+    # Set once buying signals are firm (pain_point + timeline OR supplier
+    # complaint). The next turn MUST close — no more discovery questions.
+    close_armed: bool = False
+
     # Phase entry timestamps for telemetry + debugging.
     phase_entered_at: dict[Phase, float] = field(default_factory=dict)
 
@@ -202,8 +212,12 @@ class ConversationState:
             self.consecutive_close_attempts += 1
 
     def should_force_end(self) -> bool:
-        """Stop the robot loop of 'anything else?' / 'no' / 'anything else?'"""
-        return self.consecutive_close_attempts >= 3
+        """Stop the robot loop of 'anything else?' / 'no' / 'anything else?'
+        OR exit warmly when the lead has spent 3 turns saying nothing useful."""
+        return (
+            self.consecutive_close_attempts >= 3
+            or self.unproductive_turn_count >= 3
+        )
 
 
 def _phase_rank(p: Phase) -> int:

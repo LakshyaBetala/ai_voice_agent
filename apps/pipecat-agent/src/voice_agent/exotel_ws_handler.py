@@ -823,10 +823,15 @@ def _build_deps_from_env() -> TurnDependencies:
     if groq_key:
         # Slot extraction runs on every turn. Gemini's free tier 429s under
         # live-call rate, so when Groq is available we extract with Groq too
-        # (fast, reliable) by NOT handing the adapter a Gemini key.
+        # (fast, reliable) by NOT handing the adapter a Gemini extraction
+        # key. BUT we still wire Gemini as the streaming-respond *fallback*
+        # so a Groq daily-cap hit (TPD 500k) doesn't kill the live call —
+        # production caught this with mid-stream 429s breaking calls outright.
         llm_adapter: Any = _GroqAdapter(
             api_key=groq_key, model=groq_model, client=http,
             gemini_key="", gemini_model=gemini_model,
+            fallback_gemini_key=gemini_key,
+            fallback_gemini_model=gemini_model,
         )
     else:
         llm_adapter = _GeminiAdapter(api_key=gemini_key, model=gemini_model, client=http)

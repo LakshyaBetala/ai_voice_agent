@@ -230,6 +230,38 @@ async def run_turn_streaming(
         ctx.conversation_state.backchannel_count += 1
     elif intent == "normal":
         ctx.conversation_state.backchannel_count = 0
+
+    # Sales brain — decide whether to keep digging, close, or exit warmly.
+    #
+    #   "buying-ready" = lead has given us at least one hard requirement
+    #   AND surfaced a pain point. That's enough to qualify; further
+    #   discovery is overkill, hand it to the human team via the close.
+    #
+    #   "unproductive" = lead is on-topic but giving nothing back (short
+    #   utterance, no slot info). After 3 of those in a row we exit
+    #   politely. This prevents Call-1-style 371s dead-end conversations.
+    has_pain = bool(prior_slots.pain_point)
+    has_timeline = prior_slots.timeline_days is not None
+    has_volume = prior_slots.volume_monthly_kg is not None
+    has_supplier_complaint = bool(prior_slots.current_supplier) and has_pain
+    is_buying_ready = has_pain and (has_timeline or has_volume or has_supplier_complaint)
+    if is_buying_ready:
+        ctx.conversation_state.close_armed = True
+
+    if intent == "normal":
+        word_count = len(stt_result.transcript.split()) if stt_result.transcript else 0
+        produced_info = (
+            prior_slots.product_interest
+            or prior_slots.volume_monthly_kg
+            or prior_slots.pain_point
+            or prior_slots.current_supplier
+            or (prior_slots.timeline_days is not None)
+        )
+        if word_count < 6 and not produced_info:
+            ctx.conversation_state.unproductive_turn_count += 1
+        else:
+            ctx.conversation_state.unproductive_turn_count = 0
+
     end_call = should_end_call(intent, ctx.conversation_state)
 
     # Record what the lead actually said BEFORE formatting the user message —
@@ -376,6 +408,33 @@ def _cached_prompt() -> str:
     global _PROMPT_CACHE
     _PROMPT_CACHE = load_priya_prompt()
     return _PROMPT_CACHE
+
+
+_INDIC_SCRIPT_RE = re.compile(
+    # Devanagari, Bengali, Gujarati, Tamil, Telugu, Kannada, Malayalam, Odia, Gurmukhi
+    r"[ऀ-ॿঀ-৿઀-૿஀-௿ఀ-౿"
+    r"ಀ-೿ഀ-ൿ଀-୿਀-੿]"
+)
+
+
+def _looks_like_line_noise(text: str, *, lang: str) -> bool:
+    """Heuristic: STT output that's almost certainly garbled audio rather
+    than a real lead utterance. Common in production:
+      - Indic script chars while lead has been speaking English consistently
+      - Very short noise tokens with no Latin/business words
+    Used so we re-prompt politely instead of quoting the gibberish back."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    # English call + Indic script chars → STT misfire (Bengali/Gujarati/Hindi
+    # in an EN conversation are tell-tale signs Sarvam guessed wrong on
+    # background noise).
+    if lang == "en-IN" and _INDIC_SCRIPT_RE.search(t):
+        return True
+    # Very short utterance with no alphanumeric content
+    if len(t) < 4 and not any(c.isalnum() for c in t):
+        return True
+    return False
 
 
 def _text_overlap(a: str, b: str) -> float:
@@ -660,15 +719,36 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
 
     if intent == "clarify":
         last_priya = conv.recent_priya_turns[-1] if conv.recent_priya_turns else ""
+        # When the STT is garbled (e.g. Indic script mid-English conversation,
+        # or just 1-3 chars of nonsense), the lead almost certainly had bad
+        # audio — not a comprehension issue. Don't try to rephrase a whole
+        # sales line at them; just ask them to repeat once.
+        garbled = (
+            len(lead_text.strip()) < 6
+            or _looks_like_line_noise(lead_text, lang=lang)
+        )
+        if garbled:
+            if lang == "ta-IN":
+                reprompt = "Sarr, line clear-aa keka mudiyale, konjam meadhuva sollunga sarr?"
+            elif lang == "en-IN":
+                reprompt = "Sorry sir, line wasn't clear — could you say that one more time?"
+            else:
+                reprompt = "Sir, line clear nahin aa rahi — ek baar phir bolen?"
+            parts.append(
+                f'[GARBLED audio — do NOT quote the lead\'s STT back. '
+                f'Do NOT rephrase your last line. Say EXACTLY: "{reprompt}"]'
+            )
+            return "\n".join(parts)
+
         parts.append(
-            f'Lead did NOT catch you (said "{lead_text.strip()}"). '
-            f'Your last line was: "{last_priya}". '
+            f'Lead did NOT catch you. Your last line was: "{last_priya}". '
             'REPHRASE that idea — DO NOT repeat it verbatim. '
             'Use simpler/shorter words, add a "..." pause, spell tricky terms '
             'phonetically (kemicals, eth-a-naal, kot, price-uh, raate-uh). '
             'Drop one detail if packed. Stay in the SAME language the lead used. '
             'One short sentence, then a question if natural. NEVER copy your '
-            'previous sentence word-for-word.'
+            'previous sentence word-for-word. NEVER quote the lead\'s words back '
+            'at them as "could you elaborate on X" — that\'s humiliating on a phone call.'
         )
         return "\n".join(parts)
 
@@ -689,6 +769,57 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         else:
             parts.append('Lead off-topic. Probe ONCE: "Sir, koi chemicals ya industrial supply ki requirement hai aapke business mein?"')
     else:
+        # ---- Tire-kicker exit (3 unproductive turns in a row) ----
+        # Call 1 in production went 371s/18 turns with a lead who never gave
+        # product/volume/timeline; Priya kept selling. End it warmly instead.
+        if conv.unproductive_turn_count >= 3:
+            if lang == "ta-IN":
+                exit_phrase = (
+                    "Sariyaa sarr, ungalukku enna venum-nu confirm aana, SPC "
+                    "yenakku call pannunga... naan ungaluku help pannuren. Thank you sarr!"
+                )
+            elif lang == "en-IN":
+                exit_phrase = (
+                    "No worries sir, whenever you have a specific requirement, "
+                    "do remember SPC. Thank you for your time, sir!"
+                )
+            else:
+                exit_phrase = (
+                    "Koi baat nahin sir, jab bhi specific requirement ho, SPC "
+                    "yaad rakhiyega. Aapka time diya, thank you sir!"
+                )
+            parts.append(
+                f'[EXIT NOW. Lead is not a qualifying buyer ('
+                f'{conv.unproductive_turn_count} short/non-info turns). '
+                f'Say EXACTLY: "{exit_phrase}". Nothing else.]'
+            )
+            return "\n".join(parts)
+
+        # ---- Close NOW (buying signals firm) ----
+        # When the lead has stated a pain AND a hard constraint (timeline /
+        # volume / supplier complaint), more discovery is overkill. Close.
+        if conv.close_armed and conv.consecutive_close_attempts < 1:
+            if lang == "ta-IN":
+                close_phrase = (
+                    "Sariyaa sarr, indha number ku watts-aap la quote varum, "
+                    "team-um indru call pannuvaanga. Thank you sarr!"
+                )
+            elif lang == "en-IN":
+                close_phrase = (
+                    "Got it sir — our team will send a quote on WhatsApp to "
+                    "this number and call you today. Thank you, sir!"
+                )
+            else:
+                close_phrase = (
+                    "Bilkul sir, isi number pe WhatsApp pe quote aa jayega, "
+                    "hamari team aaj hi follow-up karegi. Thank you sir!"
+                )
+            parts.append(
+                f'[CLOSE NOW. Lead gave hard requirements — stop asking '
+                f'questions. Say EXACTLY: "{close_phrase}". Nothing else.]'
+            )
+            return "\n".join(parts)
+
         # Surface EVERY known slot — without this the LLM has no memory of
         # earlier answers and re-asks "what's your delivery timeline?" right
         # after the lead said "deliver in a week". Each non-empty slot becomes
