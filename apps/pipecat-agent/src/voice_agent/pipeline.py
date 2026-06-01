@@ -26,10 +26,14 @@ To smoke-test the assembly in staging:
     python -m voice_agent.pipeline
 
 Hard limits enforced here:
-  - 360s total call duration cap (was 180s in CP2; CP3 bumped to allow EXTENSION)
-  - 170s first soft-close (LLM nudged to wrap unless buying_confidence high)
-  - 350s second soft-close (final wrap warning before hard stop)
-  - Calls 0-180s bill as 1 unit; 181-360s as 2 units. Trigger in DB.
+  - 600s total call duration cap (10-minute hard cut)
+  - Cred-based billing — al_cred = 150 sec block, ceiling-rounded:
+      0-150s     = 1 cred
+      151-300s   = 2 creds
+      301-450s   = 3 creds
+      451-600s   = 4 creds (maximum; call hard-cuts at 600s)
+  - Soft-close nudges fire ~10s before each cred boundary so the LLM has
+    time to wrap before the next al_cred is billed against the customer.
 """
 from __future__ import annotations
 
@@ -41,22 +45,29 @@ from .conversation_state import ConversationState
 from .language_state import Lang, LanguageState
 from .prompts import build_intro_text, build_system_message, load_priya_prompt
 
-# Credit-based billing tiers:
-#   0-150s  = 1 credit
-#   150-300s = 2 credits
-#   300-450s = 3 credits (hard cap, no 4th credit)
+# Credit-based billing tiers (al_cred = 150-sec block, ceiling-rounded):
+#   0-150s    = 1 cred
+#   151-300s  = 2 creds
+#   301-450s  = 3 creds
+#   451-600s  = 4 creds (maximum)
+#
+# At 600s the call is hard-cut. The customer is billed for the cred bucket
+# their call actually entered — a 151s call costs 2 creds, a 605s call costs
+# 4 creds (hard-cut prevents the 5th).
 CREDIT_1_SECONDS = 150
 CREDIT_2_SECONDS = 300
-HARD_CAP_SECONDS = 450  # 3-credit cap
-SOFT_CLOSE_1_SECONDS = 140  # Nudge before 1st credit boundary
-SOFT_CLOSE_2_SECONDS = 290  # Nudge before 2nd credit boundary
-SOFT_CLOSE_3_SECONDS = 430  # Final nudge before hard cap
+CREDIT_3_SECONDS = 450
+HARD_CAP_SECONDS = 600  # 4-cred cap, 10-minute hard cut
+MAX_BILLED_UNITS = 4
 
-# Legacy alias kept so existing tests/imports don't break.
-SOFT_CLOSE_SECONDS = SOFT_CLOSE_1_SECONDS
+# Soft-close nudges fire ~10s before each cred boundary so the LLM has a
+# window to wrap before the next cred ticks over against the customer.
+SOFT_CLOSE_1_SECONDS = 140  # Before 1st cred boundary
+SOFT_CLOSE_2_SECONDS = 290  # Before 2nd cred boundary
+SOFT_CLOSE_3_SECONDS = 440  # Before 3rd cred boundary
+SOFT_CLOSE_4_SECONDS = 580  # Final wrap before hard cap
 
-# Legacy alias kept so existing tests don't break. New code should use the
-# specific SOFT_CLOSE_1 / SOFT_CLOSE_2 names.
+# Legacy alias kept so existing imports/tests don't break.
 SOFT_CLOSE_SECONDS = SOFT_CLOSE_1_SECONDS
 
 
@@ -87,19 +98,24 @@ class CallContext:
         """Nudge before 2nd credit boundary (290s)."""
         return self.elapsed() >= SOFT_CLOSE_2_SECONDS
 
-    def should_soft_close_final(self) -> bool:
-        """Final nudge before hard cap (430s)."""
+    def should_soft_close_3(self) -> bool:
+        """Nudge before 3rd cred boundary (440s)."""
         return self.elapsed() >= SOFT_CLOSE_3_SECONDS
+
+    def should_soft_close_final(self) -> bool:
+        """Final nudge before hard cap (580s)."""
+        return self.elapsed() >= SOFT_CLOSE_4_SECONDS
 
     def should_hard_stop(self) -> bool:
         return self.elapsed() >= HARD_CAP_SECONDS
 
     def billed_units(self) -> int:
-        """Compute credits from elapsed time. Mirrors the DB trigger.
+        """Compute al_creds from elapsed time. Mirrors the DB trigger.
 
-        0-150s  = 1 credit
-        150-300s = 2 credits
-        300+     = 3 credits (capped — hard stop at 450s)
+        0-150s    = 1 cred
+        151-300s  = 2 creds
+        301-450s  = 3 creds
+        451-600s  = 4 creds (hard cap)
         """
         e = self.elapsed()
         if e <= 0:
@@ -108,7 +124,9 @@ class CallContext:
             return 1
         if e <= CREDIT_2_SECONDS:
             return 2
-        return 3
+        if e <= CREDIT_3_SECONDS:
+            return 3
+        return 4
 
 
 def make_initial_context(

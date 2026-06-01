@@ -77,14 +77,20 @@ def test_soft_close_and_hard_stop_thresholds():
     assert ctx.should_hard_stop() is True
 
 
-def test_hard_cap_is_450_seconds_per_credit_billing():
-    """450s hard cap supports 3-credit billing: 0-150s=1, 150-300s=2, 300-450s=3."""
-    assert HARD_CAP_SECONDS == 450
+def test_hard_cap_is_600_seconds_per_al_cred_billing():
+    """600s hard cap supports 4-cred al_cred billing.
+
+      0-150s    = 1 cred
+      151-300s  = 2 creds
+      301-450s  = 3 creds
+      451-600s  = 4 creds (max)
+    """
+    assert HARD_CAP_SECONDS == 600
     assert SOFT_CLOSE_SECONDS == SOFT_CLOSE_1_SECONDS
 
 
-def test_billed_units_match_credit_billing():
-    """0-150s=1 credit, 150-300s=2 credits, 300+=3 credits. Mirrors DB trigger."""
+def test_billed_units_match_al_cred_billing():
+    """4-tier al_cred billing. Mirrors DB trigger."""
     import time as _t
     from voice_agent.pipeline import make_initial_context
 
@@ -107,14 +113,26 @@ def test_billed_units_match_credit_billing():
     ctx.started_at_monotonic = _t.monotonic() - 350
     assert ctx.billed_units() == 3
 
-    ctx.started_at_monotonic = _t.monotonic() - 450
+    ctx.started_at_monotonic = _t.monotonic() - 449
     assert ctx.billed_units() == 3
 
+    ctx.started_at_monotonic = _t.monotonic() - 500
+    assert ctx.billed_units() == 4
 
-def test_three_stage_soft_close():
-    """140s, 290s, 430s soft-closes match credit tier boundaries."""
+    ctx.started_at_monotonic = _t.monotonic() - 600
+    assert ctx.billed_units() == 4
+
+
+def test_four_stage_soft_close():
+    """140s, 290s, 440s, 580s soft-closes match the four al_cred boundaries."""
     import time as _t
-    from voice_agent.pipeline import make_initial_context, SOFT_CLOSE_1_SECONDS, SOFT_CLOSE_2_SECONDS, SOFT_CLOSE_3_SECONDS
+    from voice_agent.pipeline import (
+        make_initial_context,
+        SOFT_CLOSE_1_SECONDS,
+        SOFT_CLOSE_2_SECONDS,
+        SOFT_CLOSE_3_SECONDS,
+        SOFT_CLOSE_4_SECONDS,
+    )
 
     ctx = make_initial_context(
         call_id="c1", tenant_id="t1", lead_id="L1",
@@ -123,13 +141,17 @@ def test_three_stage_soft_close():
     ctx.started_at_monotonic = _t.monotonic() - (SOFT_CLOSE_1_SECONDS + 1)
     assert ctx.should_soft_close() is True
     assert ctx.should_soft_close_2() is False
+    assert ctx.should_soft_close_3() is False
     assert ctx.should_soft_close_final() is False
-    assert ctx.should_hard_stop() is False
 
     ctx.started_at_monotonic = _t.monotonic() - (SOFT_CLOSE_2_SECONDS + 1)
     assert ctx.should_soft_close_2() is True
-    assert ctx.should_soft_close_final() is False
+    assert ctx.should_soft_close_3() is False
 
     ctx.started_at_monotonic = _t.monotonic() - (SOFT_CLOSE_3_SECONDS + 1)
+    assert ctx.should_soft_close_3() is True
+    assert ctx.should_soft_close_final() is False
+
+    ctx.started_at_monotonic = _t.monotonic() - (SOFT_CLOSE_4_SECONDS + 1)
     assert ctx.should_soft_close_final() is True
     assert ctx.should_hard_stop() is False

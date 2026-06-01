@@ -41,9 +41,10 @@ INFRA_COST_PER_CALL = 0.20            # amortized Hetzner+Cloudflare per call
 # duration ~2s of TTS => ₹0.10 saved per hit.
 CACHE_HIT_TTS_SAVINGS = 0.10
 
-# Watchdog: kill calls that exceed this many seconds past the 360s cap.
+# Watchdog: kill calls that exceed this many seconds past the cap.
+# 600s aligns with the 4-cred / 10-minute al_cred billing maximum in pipeline.py.
 RUNAWAY_GRACE_SECONDS = 10
-HARD_CAP_SECONDS = 360
+HARD_CAP_SECONDS = 600
 
 
 @dataclass
@@ -117,10 +118,10 @@ def check_runaway(*, started_at_monotonic: float, now: float | None = None) -> R
     """Called every tick by the pipeline. Returns whether to hard-kill.
 
     Two stages:
-      - HARD_CAP_SECONDS = 360: the contractual maximum. Soft-close is
-        attempted at 350 in the pipeline; if the LLM is still going at
-        360, we ask it to wrap and start the watchdog.
-      - 360 + RUNAWAY_GRACE_SECONDS: terminate unconditionally.
+      - HARD_CAP_SECONDS = 600: contractual maximum (4-cred billing tier).
+        Soft-close is attempted at 580 in the pipeline; if the LLM is
+        still going at 600, we ask it to wrap and start the watchdog.
+      - 600 + RUNAWAY_GRACE_SECONDS: terminate unconditionally.
     """
     now = now if now is not None else time.monotonic()
     elapsed = now - started_at_monotonic

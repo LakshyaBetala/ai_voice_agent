@@ -171,7 +171,8 @@ class AgentSupabaseClient:
         if duration_sec is not None:
             payload["duration_sec"] = int(duration_sec)
         if billed_units is not None:
-            payload["billed_units"] = min(billed_units, 2)
+            # al_cred billing: max 4 creds per call (150-sec blocks; hard cap 600s).
+            payload["billed_units"] = min(billed_units, 4)
         if status == "completed":
             payload["ended_at"] = datetime.now(timezone.utc).isoformat()
         await self._patch("calls", {"id": call_id}, payload)

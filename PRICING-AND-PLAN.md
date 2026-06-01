@@ -12,12 +12,28 @@
 |---|---:|
 | One-time setup (charged at contract sign) | **₹1,00,000** |
 | Monthly subscription (billed monthly, annual contract) | **₹15,000** |
-| Calls included per month | **2,000** |
-| Overage above 2,000 calls/mo | **₹10/call** |
+| **al_creds included per month** | **2,000 creds** |
+| Overage above 2,000 al_creds/mo | **₹10/cred** |
+| Per-number DID rental (we provision + manage) | **₹500/month/number** included |
 | **Year 1 total** (setup + 12 × ₹15k) | **₹2,80,000** |
 | **Year 2+ annual** (12 × ₹15k) | **₹1,80,000** |
 | Annual contract term | 12 months, auto-renew |
 | Cancel anytime after Month 1 | 30-day notice, no penalty |
+
+### al_cred billing model (REGISTERED 2026-06)
+
+1 al_cred = up to 150 seconds of call time. Creds ceiling-round per call:
+
+| Call duration | al_creds billed |
+|---|---:|
+| 0 – 150 s   | **1 cred** |
+| 151 – 300 s | **2 creds** |
+| 301 – 450 s | **3 creds** |
+| 451 – 600 s | **4 creds** |
+
+**Hard cap: 600 s (10 min)** — calls are auto-cut at this point. 4 creds is the maximum any single call can consume. This is enforced in `pipeline.py` (HARD_CAP_SECONDS=600) and the Exotel REST call time-limit so a runaway never burns more than 4 creds against the customer.
+
+Soft-close nudges fire at 140s, 290s, 440s, 580s so the LLM has a window to wrap before each cred ticks over.
 
 **Target customer profile:** B2B Indian SME or mid-market doing
 outbound sales / lead-qualification calls in volumes of 30–80/day.
@@ -137,20 +153,65 @@ We don't sacrifice quality to hit our margin.
 
 ---
 
-## Cost model — per call
+## Cost model — per al_cred (REFRESHED 2026-06)
 
-A 150-second blended-mix call:
+Live stack: Sarvam Saaras STT + Groq Llama-4-Scout (conversation LLM, with
+Gemini fallback) + Sarvam Bulbul v3 for Tamil OR smallest.ai Lightning v3.1
+for Hindi/English + Exotel @ ₹0.60/min + Gemini Flash post-call scoring (free
+tier covers SPC volume; GPT-4.1-Mini was evaluated and rejected — no free tier,
+$5 starter credits expire in 3 months, and conversation latency hit was too high).
 
-| Component | Managed (we provide telephony) | BYON (SPC's own number) |
+A 150-second call (1 al_cred). Two TTS lanes because routing is per-language:
+
+| Component | Tamil-only (Sarvam Bulbul) | Hi/En (smallest.ai) |
 |---|---:|---:|
-| Sarvam Saaras STT (₹30/hr × 2.5 min) | ₹1.25 | ₹1.25 |
-| Sarvam Bulbul TTS (~500 new chars after caching) | ₹1.00 | ₹1.00 |
-| Gemini 2.5 Flash conversation (~5k tokens) | ₹0.30 | ₹0.30 |
-| Plivo SIP outbound mobile (₹0.80/min × 2.5) | ₹2.00 | **₹0** (SPC pays direct) |
-| Post-call scoring LLM (Gemini Flash) | ₹0.10 | ₹0.10 |
-| **Per-call cost to us** | **₹4.65** | **₹2.65** |
+| Sarvam Saaras STT (₹0.50/min × 2.5) | ₹1.25 | ₹1.25 |
+| TTS (₹2/min Sarvam ta, ₹0.30/cred smallest.ai cached) | ₹2.60 | ₹0.75 |
+| Groq Llama-4-Scout (~5k tok @ $0.05/$0.25 per M) | ₹0.06 | ₹0.06 |
+| Exotel outbound (₹0.60/min × 2.5) | ₹1.50 | ₹1.50 |
+| Gemini Flash post-call scoring | ₹0.10 | ₹0.10 |
+| **Per-cred variable** | **₹5.51** | **₹3.66** |
+| + DID rental (₹500/mo / typical 1,100 creds used) | +₹0.45 | +₹0.45 |
+| + VPS + misc fixed (₹650/mo / typical creds) | +₹0.30 | +₹0.30 |
+| **Per-cred all-in** | **₹6.26** | **₹4.41** |
+
+BYON (client's own Exotel) drops the ₹1.50/cred telephony line entirely:
+- Tamil-only: **₹4.01/cred variable, ₹4.76 all-in**
+- Hi/En: **₹2.16/cred variable, ₹2.91 all-in**
+
+Note: longer calls bill more creds, so per-cred cost stays roughly constant. A
+600s call costs us ~4× the per-cred variable (~₹22 Tamil / ~₹14.50 Hi-En) and
+bills 4 creds × ₹7.50 = ₹30 to the customer — the cred ceiling protects margin.
 
 ---
+
+## Worst-case margin — by language mix, full al_cred utilisation
+
+₹15,000 / 2000 al_creds = **₹7.50/cred** customer price. If a customer
+saturates all 2000 creds in a month:
+
+| Scenario (managed, Exotel ₹0.60/min) | Cost (variable) | Fixed (DID+VPS) | Total cost | Profit | **Margin** |
+|---|---:|---:|---:|---:|---:|
+| 100% Tamil (Sarvam Bulbul) | ₹11,020 | ₹1,150 | ₹12,170 | ₹2,830 | **18.9%** |
+| 70% Tamil / 30% Hi-En blend | ₹9,910 | ₹1,150 | ₹11,060 | ₹3,940 | **26.3%** |
+| 100% Hi/En (smallest.ai) | ₹7,320 | ₹1,150 | ₹8,470 | ₹6,530 | **43.5%** |
+| Negotiated Exotel ₹0.45/min, 100% Tamil | ₹10,420 | ₹1,150 | ₹11,570 | ₹3,430 | **22.9%** |
+| Negotiated Exotel ₹0.45/min, 70/30 blend | ₹9,400 | ₹1,150 | ₹10,550 | ₹4,450 | **29.7%** |
+| BYON, 100% Tamil | ₹8,020 | ₹1,150 | ₹9,170 | ₹5,830 | **38.9%** |
+| BYON, 100% Hi/En | ₹4,320 | ₹1,150 | ₹5,470 | ₹9,530 | **63.5%** |
+
+**Realistic (typical 1,100 al_creds actually used, 70/30 Tamil blend, Exotel ₹0.60):**
+- Variable: 1,100 × ₹4.96 = ₹5,456
+- Fixed: ₹1,150
+- Total cost: ₹6,606
+- **Margin: 56%**
+
+### Conclusions
+
+- **Tamil-only managed mode at full saturation is the danger zone (~19%)**. Any cost shock — Sarvam TTS rate hike, Exotel hike — pushes us underwater. Mitigations: (1) push BYON for Tamil-heavy buyers; (2) negotiate Exotel down to ₹0.45/min; (3) deeper R2 phrase caching to cut Sarvam TTS by 30%.
+- **Typical SPC-shaped usage (~1,100 creds, blended) is healthy at 56%**.
+- **BYON is always the high-margin variant** (38-63%) — for customers procurement-led on price, default the offer to BYON.
+- **GPT-4.1-Mini summary swap declined**: no free tier (only $5 promotional credits expire in 90 days at $0.40/$1.60 per M tok). Sticking with Gemini Flash for post-call scoring (1,500 free req/day covers ~50 calls/day for free).
 
 ## Cost model — annual
 

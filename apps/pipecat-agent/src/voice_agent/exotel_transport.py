@@ -86,7 +86,7 @@ class OutboundCallRequest:
     custom_field: str | None = None  # echoed back in the start frame; call_id
     status_callback: str | None = None  # POST'd by Exotel when call ends
     record: bool = True
-    time_limit_seconds: int = 360  # matches HARD_CAP_SECONDS
+    time_limit_seconds: int = 600  # matches HARD_CAP_SECONDS (4-cred billing tier)
 
 
 @dataclass(frozen=True)
