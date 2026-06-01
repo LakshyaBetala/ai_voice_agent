@@ -168,6 +168,15 @@ EXOTEL_TTS_GAIN = float(os.environ.get("EXOTEL_TTS_GAIN", "1.0"))
 # leading "Va-" on the line. 30-60ms is imperceptible to the listener.
 EXOTEL_LEAD_SILENCE_MS = int(os.environ.get("EXOTEL_LEAD_SILENCE_MS", "50"))
 
+# Inter-sentence silent pad (ms). The streaming pipeline yields each sentence
+# as a separate WAV; without a small gap between them, the cellular channel
+# blends the trailing consonant of sentence N into the opening of sentence N+1,
+# which is what listeners hear as "the words are running together / overlapping".
+# Tamil is most sensitive — the bulbul model already pronounces slightly fast,
+# so we pad more for ta-IN. Tunable via env.
+EXOTEL_SENTENCE_GAP_MS = int(os.environ.get("EXOTEL_SENTENCE_GAP_MS", "120"))
+EXOTEL_SENTENCE_GAP_MS_TA = int(os.environ.get("EXOTEL_SENTENCE_GAP_MS_TA", "180"))
+
 # Peak-amplitude threshold below which a raw-PCM chunk counts as "silent".
 # Mirrors the local harness VAD (SILENCE_THRESHOLD=300).
 _PCM_SILENCE_THRESHOLD = 300
@@ -582,10 +591,24 @@ async def exotel_stream(ws: WebSocket, call_id: str) -> None:
                 ):
                     if isinstance(event, AudioChunkEvent):
                         try:
-                            # Only pad the FIRST sentence of a turn — between
-                            # sentences the channel is already stable and a pad
-                            # per sentence would compound noticeable delay.
-                            pad_ms = EXOTEL_LEAD_SILENCE_MS if first_chunk_of_turn else 0
+                            # First sentence of a turn: bigger pad so the
+                            # channel stabilises before the opening syllable.
+                            # Subsequent sentences: smaller "breath" gap so
+                            # Priya doesn't sound like she's running words
+                            # together — Tamil voice especially. Without this
+                            # the trailing consonant of one sentence blends
+                            # into the opening of the next on the cellular
+                            # line, which leads complained about.
+                            current_lang = (
+                                active.ctx.language_state.current.value
+                                if active.ctx.language_state else "hi-IN"
+                            )
+                            if first_chunk_of_turn:
+                                pad_ms = EXOTEL_LEAD_SILENCE_MS
+                            elif current_lang == "ta-IN":
+                                pad_ms = EXOTEL_SENTENCE_GAP_MS_TA
+                            else:
+                                pad_ms = EXOTEL_SENTENCE_GAP_MS
                             first_chunk_of_turn = False
                             out_pcm = tts_wav_to_exotel_pcm(
                                 event.audio, EXOTEL_STREAM_SAMPLE_RATE,

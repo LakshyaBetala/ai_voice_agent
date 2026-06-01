@@ -1,14 +1,32 @@
 # Place a Priya call. Usage:
-#   .\call.ps1 9876543210
-#   .\call.ps1 9876543210 Suresh
-#   .\call.ps1 +919876543210 Suresh ta-IN
+#   .\call.ps1 9876543210                       (default Hindi)
+#   .\call.ps1 9876543210 Suresh ta             (Tamil)
+#   .\call.ps1 9876543210 Suresh ta-IN          (Tamil, explicit)
+#   .\call.ps1 +919876543210 Suresh en          (English)
 #
-# Args: <number> [name] [lang]   lang = hi-IN (default) | ta-IN | en-IN
+# Args: <number> [name] [lang]
+#   lang accepts: hi | ta | en  OR  hi-IN | ta-IN | en-IN  (case-insensitive)
 param(
     [Parameter(Mandatory = $true, Position = 0)][string]$To,
     [Parameter(Position = 1)][string]$Name = "Sir",
-    [Parameter(Position = 2)][ValidateSet("hi-IN", "ta-IN", "en-IN")][string]$Lang = "hi-IN"
+    [Parameter(Position = 2)][string]$Lang = "hi-IN"
 )
+
+# Normalise lang shortcuts so Tamil calls are one keystroke.
+$lcLang = $Lang.ToLower()
+switch ($lcLang) {
+    "ta"    { $Lang = "ta-IN" }
+    "tamil" { $Lang = "ta-IN" }
+    "hi"    { $Lang = "hi-IN" }
+    "hindi" { $Lang = "hi-IN" }
+    "en"    { $Lang = "en-IN" }
+    "english" { $Lang = "en-IN" }
+    default { $Lang = $lcLang }
+}
+if ($Lang -notin @("hi-IN", "ta-IN", "en-IN")) {
+    Write-Host "Unsupported lang '$Lang'. Use ta / hi / en (or ta-IN / hi-IN / en-IN)." -ForegroundColor Red
+    exit 1
+}
 
 # Normalise: bare 10-digit Indian number -> +91XXXXXXXXXX. Keep +<...> as-is.
 if ($To -notmatch '^\+') {

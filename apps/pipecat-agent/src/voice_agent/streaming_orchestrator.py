@@ -138,12 +138,88 @@ def sanitize_for_tts(text: str) -> str:
     Removes parenthetical asides (often the LLM glossing its own Tamil into
     English), 'Translation:' / 'Note:' prefixes, and leading/trailing
     quotation marks added by the LLM dressing up its reply.
+
+    Order matters: trim whitespace BEFORE stripping wrapping quotes, otherwise
+    leading/trailing spaces hide the quote chars from the anchored regex.
     """
     if not text:
         return text
     cleaned = _PARENS_RE.sub("", text)
     cleaned = _TRANSLATION_PREFIX.sub("", cleaned)
-    cleaned = _WRAPPING_QUOTES.sub("", cleaned).strip()
+    cleaned = _WRAPPING_QUOTES.sub("", cleaned.strip()).strip()
+    return cleaned
+
+
+# -- Tamil pacing pre-processor --------------------------------------------
+#
+# Sarvam's bulbul ta-IN voice speaks slightly fast and tends to run clauses
+# together on the cellular line. The model honours ellipses (...) as a real
+# in-line pause but treats a plain comma as a near-zero gap. We pre-process
+# Tamil-bound text to force breathing room:
+#
+#   "Sari sir, indha number ku WhatsApp la quote varum, team call pannuvaanga."
+#   → "Sari sir... indha number ku WhatsApp la quote varum... team call pannuvaanga."
+#
+# Crucial after the opening ack ("Sari sir") which otherwise melts into the
+# next clause. We don't touch en-IN / hi-IN — those voices already pace fine.
+
+_TA_COMMA_RE = re.compile(r"\s*,\s+")
+_TA_ELLIPSIS_RE = re.compile(r"\.{2,}")
+_TA_ACK_RE = re.compile(
+    r"^(sari sir|sari|aama sir|aama|enna sir|paarunga sir|paarunga|"
+    r"vanakkam sir|hello sir|done sir|ok-aa|okay sir)\b\s*",
+    re.IGNORECASE,
+)
+
+
+def pace_for_ta_tts(text: str) -> str:
+    """Insert breath pauses suitable for Sarvam Tamil TTS.
+
+    Sarvam's ta-IN voice treats "..." as a real ~300ms pause but treats a
+    plain comma as a near-zero gap. To stop clauses melting together on the
+    cellular line we:
+
+      1. Force a pause right after the opening ack ("Sari sir, ..." → "Sari sir... ...").
+      2. Convert every mid-sentence comma into an ellipsis (clause-boundary pause).
+      3. Collapse any over-long ellipsis run to exactly "..." so timing stays predictable.
+    """
+    if not text:
+        return text
+    out = text.strip()
+
+    # 1. Pause after opening ack — leading "Sari sir," → "Sari sir... "
+    # Only inject the breath when there's a real clause to follow. "Done sir!"
+    # alone should stay "Done sir!" — adding "..." before the "!" sounds wrong.
+    m = _TA_ACK_RE.match(out)
+    if m:
+        ack = out[:m.end()].rstrip(", ")
+        rest = out[m.end():].lstrip(", ")
+        if rest and re.match(r"[A-Za-z]", rest):
+            out = f"{ack}... {rest}"
+        elif rest:
+            # rest is just trailing punctuation like "!" — keep tight, no space.
+            out = f"{ack}{rest}"
+        else:
+            out = ack
+
+    # 2. Mid-sentence commas → ellipses (clause-boundary pause).
+    out = _TA_COMMA_RE.sub("... ", out)
+
+    # 3. Normalise any "..." run (2+ dots) to exactly "...".
+    out = _TA_ELLIPSIS_RE.sub("...", out)
+
+    # 4. Collapse any whitespace runs caused by the substitutions.
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def prepare_for_tts(text: str, lang: str) -> str:
+    """Sanitiser + per-language pacing. Single entry point for TTS-bound text."""
+    cleaned = sanitize_for_tts(text)
+    if not cleaned:
+        return cleaned
+    if lang == "ta-IN":
+        cleaned = pace_for_ta_tts(cleaned)
     return cleaned
 
 
@@ -211,7 +287,9 @@ async def run_turn_streaming(
         lead_first_name=ctx.lead_first_name,
         lead_company=ctx.lead_company,
     )
-    system_msg += "\n\n" + system_prompt_addendum(ctx.conversation_state)
+    system_msg += "\n\n" + system_prompt_addendum(
+        ctx.conversation_state, language=transition.current_language.value
+    )
 
     pain = _pain_hypothesis_for_turn(ctx, prior_slots, transition.current_language.value)
     if pain:
@@ -304,7 +382,9 @@ async def run_turn_streaming(
         if len(sentences) > 1:
             # All but last are complete sentences → TTS + yield
             for complete_sentence in sentences[:-1]:
-                spoken = sanitize_for_tts(complete_sentence)
+                spoken = prepare_for_tts(
+                    complete_sentence, transition.current_language.value
+                )
                 if not spoken:
                     continue  # whole sentence was an aside / stage marker
                 if not first_sentence_done:
@@ -341,7 +421,7 @@ async def run_turn_streaming(
             sentence_buffer = sentences[-1]  # keep incomplete tail
 
     # Flush remaining buffer
-    tail = sanitize_for_tts(sentence_buffer.strip())
+    tail = prepare_for_tts(sentence_buffer.strip(), transition.current_language.value)
     if tail:
         if not first_sentence_done:
             timings["llm_first_sentence_ms"] = int(
@@ -669,17 +749,21 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
 
     last_priya = conv.recent_priya_turns[-1] if conv.recent_priya_turns else ""
     if lang == "ta-IN":
-        # Strong pin: examples in the system prompt skew Hindi, so the LLM
-        # tends to drift back. Anchor the LLM to its last Tamil turn and
-        # explicitly forbid Hindi-only words.
+        # Strong pin + pronunciation guard: examples in the system prompt skew
+        # Hindi so the LLM drifts back. Also forbid the stilted slang forms
+        # (sariyaa / sarr / paesalaam / kandipaa) — the Tamil TTS over-stresses
+        # them and listeners complained.
         parts.append(
             '[TANGLISH ONLY. Tamil grammar + English business words. '
             'ZERO Hindi words — no "achha", "bilkul", "haan ji", "theek hai", '
             '"karenge", "kijiye", "dijiye", "boliye", "bataiye". '
-            'Use sarr/sariya/iruku/thaaren/panren/paesalaam/paathaachu. '
-            'Open ONLY with "Vanakkam sarr" or "Hello sarr" — never "Vaango sarr" '
-            'on an outbound call (vaango = "welcome in"; wrong context). '
-            'You spoke Tamil last turn — stay in Tamil unless lead asks otherwise.]'
+            'USE THESE clean forms: sir (NOT sarr), sari (NOT sariyaa), '
+            'irukku (NOT iruku), tharen (NOT thaaren), pannuren (NOT panren), '
+            'pesalam (NOT paesalaam), kandippa (NOT kandipaa), evlo (NOT yevalavu), '
+            'rate (NOT raate-uh), quote (NOT kot), delivery (NOT delivary), '
+            'WhatsApp (NOT watts-aap). Always insert a comma after the opening '
+            'ack. Open ONLY with "Vanakkam sir" or "Hello sir" — never "Vaanga '
+            'sir" (vaanga = welcome in; wrong on outbound). Stay in Tamil.]'
         )
         if last_priya:
             parts.append(f'[Your last reply (Tamil): "{last_priya}"]')
@@ -729,7 +813,7 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         )
         if garbled:
             if lang == "ta-IN":
-                reprompt = "Sarr, line clear-aa keka mudiyale, konjam meadhuva sollunga sarr?"
+                reprompt = "Sir, line clear-aa keka mudiyala, konjam meadhuva sollunga sir?"
             elif lang == "en-IN":
                 reprompt = "Sorry sir, line wasn't clear — could you say that one more time?"
             else:
@@ -744,7 +828,7 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
             f'Lead did NOT catch you. Your last line was: "{last_priya}". '
             'REPHRASE that idea — DO NOT repeat it verbatim. '
             'Use simpler/shorter words, add a "..." pause, spell tricky terms '
-            'phonetically (kemicals, eth-a-naal, kot, price-uh, raate-uh). '
+            'phonetically (kemicals only — keep rate/price/quote/delivery as plain English). '
             'Drop one detail if packed. Stay in the SAME language the lead used. '
             'One short sentence, then a question if natural. NEVER copy your '
             'previous sentence word-for-word. NEVER quote the lead\'s words back '
@@ -753,21 +837,56 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         return "\n".join(parts)
 
     if intent == "close":
-        parts.append('Lead wants to CLOSE. Say ONLY: "Bilkul sir, isi number pe WhatsApp pe quote aa jayega. Thank you!" Then STOP.')
+        if lang == "ta-IN":
+            parts.append('Lead wants to CLOSE. Say ONLY: "Sari sir, indha number ku WhatsApp la quote varum, team call pannuvaanga. Thank you sir!" Then STOP.')
+        elif lang == "en-IN":
+            parts.append('Lead wants to CLOSE. Say ONLY: "Got it sir, our team will send a quote on WhatsApp to this number. Thank you, sir!" Then STOP.')
+        else:
+            parts.append('Lead wants to CLOSE. Say ONLY: "Bilkul sir, isi number pe WhatsApp pe quote aa jayega. Thank you!" Then STOP.')
     elif intent == "reject":
         if conv.reject_count >= 2:
-            parts.append('Still no. Warm exit: "Koi baat nahi sir, zarurat ho to SPC yaad rakhiyega. Good day!" Then STOP.')
+            if lang == "ta-IN":
+                parts.append('Still no. Warm exit: "Sari sir, requirement vandha SPC ku call pannunga. Thank you sir!" Then STOP.')
+            elif lang == "en-IN":
+                parts.append('Still no. Warm exit: "No problem sir, whenever you need chemicals do remember SPC. Good day!" Then STOP.')
+            else:
+                parts.append('Still no. Warm exit: "Koi baat nahi sir, zarurat ho to SPC yaad rakhiyega. Good day!" Then STOP.')
         else:
-            parts.append('Lead not interested. Don\'t push the sale — ask for a REFERRAL once: "Koi baat nahi sir. Aapke kisi jaan-pehchaan ko chemicals supply chahiye to bata dijiye, hum acchi service denge?"')
+            if lang == "ta-IN":
+                parts.append('Lead not interested. Don\'t push — ask for a REFERRAL ONCE: "Sari sir. Ungal nanban yaaravadhu chemicals venum-na, indha number ku sollunga, naanga nalla service kuduppom."')
+            elif lang == "en-IN":
+                parts.append('Lead not interested. Don\'t push — ask for a REFERRAL ONCE: "No problem sir. If anyone you know needs chemical supplies, do share our number — we will look after them well."')
+            else:
+                parts.append('Lead not interested. Don\'t push — ask for a REFERRAL once: "Koi baat nahi sir. Aapke kisi jaan-pehchaan ko chemicals supply chahiye to bata dijiye, hum acchi service denge?"')
     elif intent == "abuse":
-        parts.append('Lead abusive. Say ONLY: "Theek hai sir, good day." Nothing else.')
+        if lang == "ta-IN":
+            parts.append('Lead abusive. Say ONLY: "Sari sir, good day." Nothing else.')
+        elif lang == "en-IN":
+            parts.append('Lead abusive. Say ONLY: "Thank you sir, good day." Nothing else.')
+        else:
+            parts.append('Lead abusive. Say ONLY: "Theek hai sir, good day." Nothing else.')
     elif intent == "wrong":
-        parts.append('Wrong person / off-topic. Say ONLY: "Sorry sir, aapka time liya. Good day!" Then STOP.')
+        if lang == "ta-IN":
+            parts.append('Wrong person / off-topic. Say ONLY: "Sorry sir, ungal time waste pannitten. Good day sir!" Then STOP.')
+        elif lang == "en-IN":
+            parts.append('Wrong person / off-topic. Say ONLY: "Sorry sir, took your time. Good day!" Then STOP.')
+        else:
+            parts.append('Wrong person / off-topic. Say ONLY: "Sorry sir, aapka time liya. Good day!" Then STOP.')
     elif intent == "offtopic":
         if conv.off_topic_count >= 2:
-            parts.append('Still off-topic. End: "Koi baat nahi sir, good day!" STOP.')
+            if lang == "ta-IN":
+                parts.append('Still off-topic. End: "Sari sir, good day sir!" STOP.')
+            elif lang == "en-IN":
+                parts.append('Still off-topic. End: "No problem sir, good day!" STOP.')
+            else:
+                parts.append('Still off-topic. End: "Koi baat nahi sir, good day!" STOP.')
         else:
-            parts.append('Lead off-topic. Probe ONCE: "Sir, koi chemicals ya industrial supply ki requirement hai aapke business mein?"')
+            if lang == "ta-IN":
+                parts.append('Lead off-topic. Probe ONCE: "Sir, ungal business la chemicals or industrial supply requirement irukkaa sir?"')
+            elif lang == "en-IN":
+                parts.append('Lead off-topic. Probe ONCE: "Sir, does your business have any chemicals or industrial supply requirement?"')
+            else:
+                parts.append('Lead off-topic. Probe ONCE: "Sir, koi chemicals ya industrial supply ki requirement hai aapke business mein?"')
     else:
         # ---- Tire-kicker exit (3 unproductive turns in a row) ----
         # Call 1 in production went 371s/18 turns with a lead who never gave
@@ -775,8 +894,8 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         if conv.unproductive_turn_count >= 3:
             if lang == "ta-IN":
                 exit_phrase = (
-                    "Sariyaa sarr, ungalukku enna venum-nu confirm aana, SPC "
-                    "yenakku call pannunga... naan ungaluku help pannuren. Thank you sarr!"
+                    "Sari sir, ungalukku enna venum-nu confirm aana, SPC ku "
+                    "call pannunga... naan help pannuren. Thank you sir!"
                 )
             elif lang == "en-IN":
                 exit_phrase = (
@@ -801,8 +920,8 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
         if conv.close_armed and conv.consecutive_close_attempts < 1:
             if lang == "ta-IN":
                 close_phrase = (
-                    "Sariyaa sarr, indha number ku watts-aap la quote varum, "
-                    "team-um indru call pannuvaanga. Thank you sarr!"
+                    "Sari sir, indha number ku WhatsApp la quote varum, "
+                    "team indre call pannuvaanga. Thank you sir!"
                 )
             elif lang == "en-IN":
                 close_phrase = (
@@ -819,6 +938,69 @@ def _format_user_message(lead_text, slots, conv, *, lang: str = "hi-IN", intent:
                 f'questions. Say EXACTLY: "{close_phrase}". Nothing else.]'
             )
             return "\n".join(parts)
+
+        # ---- Lead temperature — concrete sales directive every turn -----
+        # Without an explicit temperature tag, the LLM treats every lead the
+        # same: keep selling, keep asking. A real TN sales operator reads
+        # heat instantly — hot leads get closed in the next sentence, warm
+        # leads get ONE pain probe, cold leads get a warm goodbye. We surface
+        # the heat here so Priya's next line matches the room.
+        temperature = slots.live_temperature(turn_idx=turn)
+        if temperature == "hot":
+            if lang == "ta-IN":
+                heat_directive = (
+                    "[TEMPERATURE: HOT. Stop discovery. CLOSE this turn — "
+                    "'Sari sir, indha number ku WhatsApp la quote varum, "
+                    "team indre call pannuvaanga. Thank you sir!']"
+                )
+            elif lang == "en-IN":
+                heat_directive = (
+                    "[TEMPERATURE: HOT. Stop discovery. CLOSE this turn — "
+                    "'Got it sir, our team will send a quote on WhatsApp to "
+                    "this number and call you today. Thank you, sir!']"
+                )
+            else:
+                heat_directive = (
+                    "[TEMPERATURE: HOT. Stop discovery. CLOSE this turn — "
+                    "'Bilkul sir, isi number pe WhatsApp pe quote aa jayega, "
+                    "team aaj hi call karegi. Thank you sir!']"
+                )
+            parts.append(heat_directive)
+        elif temperature == "warm":
+            if lang == "ta-IN":
+                parts.append(
+                    "[TEMPERATURE: WARM. Lead is engaged. Ask the ONE missing "
+                    "qualifier (volume / timeline / pain) in TAMIL — start with "
+                    "'Sari sir, ...' + the question. Build toward the close, do "
+                    "NOT list products.]"
+                )
+            elif lang == "en-IN":
+                parts.append(
+                    "[TEMPERATURE: WARM. Lead is engaged. Ask the ONE missing "
+                    "qualifier (volume / timeline / pain). Build toward the "
+                    "close, do NOT list products.]"
+                )
+            else:
+                parts.append(
+                    "[TEMPERATURE: WARM. Lead is engaged. Ask the ONE missing "
+                    "qualifier (volume / timeline / pain). Build toward the "
+                    "close, do NOT list products.]"
+                )
+        elif temperature == "cold":
+            if lang == "ta-IN":
+                parts.append(
+                    "[TEMPERATURE: COLD. No buying signals after 3+ turns. "
+                    "ONE last attempt — single concrete pain question in TAMIL "
+                    "('Ungal current supplier la enna problem irukku sir?'). "
+                    "If still no answer next turn, exit warmly.]"
+                )
+            else:
+                parts.append(
+                    "[TEMPERATURE: COLD. No buying signals after 3+ turns. "
+                    "ONE last attempt — single concrete pain question. "
+                    "If still no answer next turn, exit warmly.]"
+                )
+        # "unknown" → no extra directive; let phase hints drive.
 
         # Surface EVERY known slot — without this the LLM has no memory of
         # earlier answers and re-asks "what's your delivery timeline?" right

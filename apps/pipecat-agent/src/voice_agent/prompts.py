@@ -55,9 +55,11 @@ def build_intro_text(*, lang: str, first_name: str | None) -> str:
     if lang == "hi-IN":
         who = f"Haan {name} ji, namaste! " if name else "Namaste sir! "
         return f"{who}Main Priya, Supreme Petrochemicals Chennai se. Do minute baat ho sakti hai?"
-    # ta-IN
+    # ta-IN — clean Tamil spellings that Sarvam's bulbul ta-IN model pronounces
+    # naturally. "sarr"/"sariyaa" were over-stressed by the TTS; "sir"/"sari"
+    # land cleanly in the Tamil voice. "pesalama" stays as the standard form.
     who = f"Vanakkam {name} sir, " if name else "Vanakkam sir, "
-    return f"{who}naan Priya, Supreme Petrochemicals Chennai. Rendu nimisham pesalama?"
+    return f"{who}naan Priya, Supreme Petrochemicals Chennai-la irundhu. Rendu nimisham pesalama?"
 
 
 def build_system_message(

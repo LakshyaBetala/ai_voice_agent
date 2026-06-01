@@ -167,7 +167,12 @@ class ConversationState:
         return self.phase
 
     def record_priya_turn(self, text: str) -> None:
-        """Called after Priya speaks. Updates ack tracker + recent buffer + filler audit."""
+        """Called after Priya speaks. Updates ack tracker + recent buffer + filler audit.
+
+        Filler audit tracks Priya's own filler density — too few fillers in a
+        row and she starts sounding formal/robotic. The lead's fillers are
+        irrelevant to that.
+        """
         ack = _extract_leading_ack(text)
         if ack:
             self.used_acknowledgments.add(ack)
@@ -175,6 +180,10 @@ class ConversationState:
         self.recent_priya_turns.append(text)
         if len(self.recent_priya_turns) > RECENT_TURNS_WINDOW:
             self.recent_priya_turns = self.recent_priya_turns[-RECENT_TURNS_WINDOW:]
+
+        self.filler_window.append(_contains_filler(text))
+        if len(self.filler_window) > FILLER_AUDIT_WINDOW:
+            self.filler_window = self.filler_window[-FILLER_AUDIT_WINDOW:]
 
     def record_lead_turn(self, text: str) -> None:
         """Append a lead utterance to the rolling window. Empty/whitespace skipped."""
@@ -184,10 +193,6 @@ class ConversationState:
         self.recent_lead_turns.append(t)
         if len(self.recent_lead_turns) > RECENT_TURNS_WINDOW:
             self.recent_lead_turns = self.recent_lead_turns[-RECENT_TURNS_WINDOW:]
-
-        self.filler_window.append(_contains_filler(text))
-        if len(self.filler_window) > FILLER_AUDIT_WINDOW:
-            self.filler_window = self.filler_window[-FILLER_AUDIT_WINDOW:]
 
     def filler_audit_failing(self) -> bool:
         """True when the last N Priya turns had fewer than required fillers.
@@ -262,12 +267,12 @@ def _contains_filler(text: str) -> bool:
     return False
 
 
-def system_prompt_addendum(state: ConversationState) -> str:
+def system_prompt_addendum(state: ConversationState, language: str = "hi-IN") -> str:
     """Per-turn dynamic addendum injected into Priya's system prompt.
 
-    This is the bridge between the state machine and the LLM. The base
-    priya-system.md describes "be human-like"; this addendum tells the
-    LLM the *specific current constraints* that change every turn.
+    The hints below are language-aware. Earlier the close hint was hard-coded
+    Hindi ("isi number pe WhatsApp pe quote"), which kept leaking Hindi tokens
+    into Tamil replies — exactly what TN leads notice and complain about.
     """
     parts: list[str] = []
 
@@ -275,6 +280,60 @@ def system_prompt_addendum(state: ConversationState) -> str:
         "<format>ROMAN SCRIPT ONLY. 1-2 sentences. "
         "Never say your name or company. Never greet.</format>"
     )
+
+    # Hard language pin per turn. Critical for Tamil: without this the LLM
+    # keeps drifting back to Hindi tokens because the corpus skews that way.
+    if language == "ta-IN":
+        parts.append(
+            "<LANG_PIN>RESPOND IN TANGLISH (Tamil grammar + English business words). "
+            "ZERO HINDI TOKENS. Banned: isi, aa jayega, jayega, deti hoon, "
+            "karte hain, achha, bilkul, theek hai, mai, hum, hain, kijiye, "
+            "bhejna, bhej, toh, abhi. Use clean spellings: sir (not sarr), "
+            "sari (not sariyaa), irukku, tharen, pannuren, sollunga, anuppuren, "
+            "pesalam, kandippa, evlo. Always comma after the opening ack.</LANG_PIN>"
+        )
+        # Override ack filler nudge for Tamil — Hindi fillers sound wrong here.
+        ack_nudge_lang = "sari/aama/enna"
+        close_hint = (
+            "Close in PURE TAMIL: "
+            "'Sari sir, indha number ku WhatsApp la quote varum, "
+            "team call pannuvaanga.' Then thank + stop."
+        )
+        connect_hint = "Ungal company enna line sir? ONE question only, in Tamil."
+        discover_hint = (
+            "Find their pain in Tamil — delivery-aa, rate-aa, quality-aa? "
+            "Tamil only, no Hindi."
+        )
+        qualify_hint = (
+            "Ask volume / timeline / current supplier in Tamil "
+            "(evlo venum, evlo naal, yaaru kitta vangureenga). "
+            "Give ONE value point in Tamil."
+        )
+        ext_hint = "Strong buying signal. Push for the Tamil close NOW."
+    elif language == "en-IN":
+        parts.append(
+            "<LANG_PIN>RESPOND IN INDIAN BUSINESS ENGLISH. "
+            "No Hindi or Tamil tokens unless the lead just used them.</LANG_PIN>"
+        )
+        ack_nudge_lang = "right/sure/got it"
+        close_hint = (
+            "Close: 'Our team will send a quote on WhatsApp to this number, sir.' "
+            "Then thank + stop."
+        )
+        connect_hint = "Ask about their business. ONE question only."
+        discover_hint = "Find their pain — delivery? pricing? quality?"
+        qualify_hint = "Ask volume, timeline, current supplier. Give ONE value point."
+        ext_hint = "Strong signal. Push for close."
+    else:  # hi-IN
+        ack_nudge_lang = "ji/haan/achha"
+        close_hint = (
+            "Close: 'Isi number pe WhatsApp pe quote aa jayega hamare team se.' "
+            "Then thank + stop."
+        )
+        connect_hint = "Ask about their business. ONE question only."
+        discover_hint = "Find their pain — delivery? pricing? quality?"
+        qualify_hint = "Ask volume, timeline, current supplier. Give ONE value point."
+        ext_hint = "Strong signal. Push for close."
 
     parts.append(f"<current_phase>{state.phase.value}</current_phase>")
 
@@ -292,14 +351,20 @@ def system_prompt_addendum(state: ConversationState) -> str:
         )
 
     if state.filler_audit_failing():
-        parts.append("<nudge>Add filler: ji/haan/achha</nudge>")
+        parts.append(f"<nudge>Add filler: {ack_nudge_lang}</nudge>")
+
+    if state.close_armed:
+        parts.append(
+            f"<CLOSE_NOW>Buying signal detected. Do the close THIS TURN. "
+            f"{close_hint}</CLOSE_NOW>"
+        )
 
     phase_hints = {
-        Phase.CONNECT: "Ask about their business. ONE question only.",
-        Phase.DISCOVER: "Find their pain — delivery? pricing? quality?",
-        Phase.QUALIFY: "Ask volume, timeline, current supplier. Give ONE value point.",
-        Phase.CLOSE: "Close: isi number pe WhatsApp pe quote. Then goodbye.",
-        Phase.EXTENSION: "Strong signal. Push for close.",
+        Phase.CONNECT: connect_hint,
+        Phase.DISCOVER: discover_hint,
+        Phase.QUALIFY: qualify_hint,
+        Phase.CLOSE: close_hint,
+        Phase.EXTENSION: ext_hint,
     }
     hint = phase_hints.get(state.phase)
     if hint:

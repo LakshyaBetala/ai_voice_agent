@@ -142,19 +142,19 @@ TOP_HOT_PHRASES: dict[str, list[str]] = {
         "What's your typical monthly volume?",
     ],
     "ta-IN": [
-        "Sari.",
-        "Aama.",
-        "Puriyudhu.",
+        "Sari sir.",
+        "Aama sir.",
+        "Puriyudhu sir.",
         "Sari sari.",
-        "Innum oru kelvi.",
-        "Ungaloda time price-aanadhu, naan quickly mudichuren.",
-        "Naan ungalukku quote anuparen.",
-        "Sample venum-naa anuppa mudiyum.",
-        "WhatsApp-la details anuppa-laama?",
-        "Ungaloda peese romba nalla irundhuchu.",
-        "Andha problem ungalukku irukka?",
-        "Adhanale enna impact aagudhu?",
-        "Ovvoru maathamum yevvalavu venum?",
+        "Innum oru kelvi sir.",
+        "Ungal time priceful, naan konjam quickly mudikkuren.",
+        "Naan ungalukku quote anuppuren sir.",
+        "Sample venumna anuppuren sir.",
+        "WhatsApp la details anuppalaamaa sir?",
+        "Ungalode pechu nallaa irundhuchu sir.",
+        "Andha problem ungalukku irukkaa sir?",
+        "Adhanale enna impact aagudhu sir?",
+        "Ovvoru maatham evlo venum sir?",
     ],
 }
 
@@ -166,7 +166,7 @@ TOP_HOT_PHRASES: dict[str, list[str]] = {
 ACK_CLIPS: dict[str, list[str]] = {
     "hi-IN": ["Haan ji.", "Achha.", "Theek hai.", "Bilkul.", "Samjha."],
     "en-IN": ["Got it.", "I see.", "Right.", "Okay.", "Sure."],
-    "ta-IN": ["Sari.", "Aama.", "Puriyudhu.", "Sari sari."],
+    "ta-IN": ["Sari sir.", "Aama sir.", "Puriyudhu sir.", "Sari sari."],
 }
 
 

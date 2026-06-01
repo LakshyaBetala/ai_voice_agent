@@ -139,7 +139,9 @@ async def run_turn(
         lead_first_name=ctx.lead_first_name,
         lead_company=ctx.lead_company,
     )
-    system_msg += "\n\n" + system_prompt_addendum(ctx.conversation_state)
+    system_msg += "\n\n" + system_prompt_addendum(
+        ctx.conversation_state, language=transition.current_language.value
+    )
 
     pain = _pain_hypothesis_for_turn(ctx, prior_slots, transition.current_language.value)
     if pain:

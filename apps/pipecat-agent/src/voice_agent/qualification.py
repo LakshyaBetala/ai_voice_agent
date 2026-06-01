@@ -76,6 +76,46 @@ class QualificationSlots:
             "last_turn_idx": turn_idx,
         }
 
+    def live_temperature(self, *, turn_idx: int = 0) -> str:
+        """Live hot/warm/cold/unknown classification using only what's known now.
+
+        Why this exists
+        ---------------
+        `score()` requires `spc_catalog` membership AND a decision_role —
+        both rare in the first 4-5 turns, so it returns "cold" for everyone
+        early on. The LLM then never gets a strong "this is hot, CLOSE" signal
+        when the lead has actually given clear buying intent.
+
+        This is the permissive live version:
+          hot      → buying_confidence ≥ 0.7  OR  (pain + timeline ≤ 30d)
+          warm     → at least one of: product_interest / current_supplier /
+                     pain_point / volume / timeline   AND  buying_confidence ≥ 0.4
+          cold     → 3+ turns elapsed and we still know nothing useful
+          unknown  → too early to tell (first 2-3 turns, no signal yet)
+        """
+        if self.buying_confidence >= 0.7:
+            return "hot"
+        if (
+            self.pain_point
+            and self.timeline_days is not None
+            and self.timeline_days <= 30
+        ):
+            return "hot"
+        has_any_slot = (
+            self.product_interest
+            or self.volume_monthly_kg
+            or self.current_supplier
+            or self.pain_point
+            or self.timeline_days is not None
+        )
+        if has_any_slot and self.buying_confidence >= 0.4:
+            return "warm"
+        if has_any_slot:
+            return "warm"
+        if turn_idx >= 3:
+            return "cold"
+        return "unknown"
+
     def score(self, spc_catalog: frozenset[str]) -> str:
         """Compute Hot/Warm/Cold from slots. Mirrors the scoring rule in spec section 4.3."""
         in_catalog = (
